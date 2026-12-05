@@ -72,13 +72,40 @@ async def test_contract_decimal_and_moscow_date_with_exclusive_end():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("include_window", [False, True])
+async def test_previous_moscow_day_is_ignored_once_without_expanding_the_window(include_window):
+    previous_day = "2026-11-15T05:00:00Z"
+    rows = [bar(previous_day, is_data_snapshot=False)]
+    rejected = []
+    if include_window:
+        rejected = [previous_day, "2026-11-14T05:00:00Z", "2026-11-20T21:00:00Z"]
+        rows = [bar(f"2026-11-{day}T05:00:00Z") for day in range(16, 21)] + rows
+        rows.extend(bar(stamp) for stamp in rejected)
+
+    def handler(request):
+        if request.method == "POST":
+            return httpx.Response(200, json={"token": JWT})
+        return httpx.Response(200, json={"symbol": "GAZP@MISX", "bars": rows})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await FinamAdapter(SECRET, client=client).fetch_daily(
+            "GAZP", date(2026, 11, 16), date(2026, 11, 21), AdjustmentMode.RAW,
+        )
+    expected_dates = [date(2026, 11, day) for day in range(16, 21)] if include_window else []
+    assert result.status is (FetchStatus.OK if include_window else FetchStatus.EMPTY)
+    assert [quote.quote_time.date() for quote in result.bars] == expected_dates
+    assert result.ignored_boundary_rows == 1
+    assert [failure.payload["timestamp"] for failure in result.parse_failures] == rejected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status,exception,code", [
     (401, PermanentIOError, "FINAM_AUTHORIZATION_FAILED"),
     (403, PermanentIOError, "FINAM_AUTHORIZATION_FAILED"),
     (400, PermanentIOError, "FINAM_HTTP_ERROR"),
     (404, PermanentIOError, "FINAM_HTTP_ERROR"),
     (302, PermanentIOError, "FINAM_HTTP_ERROR"),
-    (429, TransientIOError, "FINAM_SOURCE_TRANSIENT"),
+    (429, TransientIOError, "FINAM_RATE_LIMITED"),
     (500, TransientIOError, "FINAM_SOURCE_TRANSIENT"),
     (503, TransientIOError, "FINAM_SOURCE_TRANSIENT"),
 ])
@@ -182,3 +209,58 @@ async def test_network_exception_is_sanitized():
             await FinamAdapter(SECRET, client=client).fetch_daily("GAZP", START, END, AdjustmentMode.RAW)
     assert caught.value.code == "FINAM_NETWORK_ERROR"
     assert SECRET not in str(caught.value) and JWT not in str(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_timestamp", [None, "2026-11-20T07:12:00Z"])
+async def test_m1_uses_utc_and_excludes_the_window_end(bad_timestamp):
+    def handler(request):
+        if request.method == "POST":
+            assert request.url.path == "/v1/sessions"
+            return httpx.Response(200, json={"token": JWT})
+        assert request.url.path == "/v1/instruments/GAZP@MISX/bars"
+        assert dict(request.url.params) == {
+            "timeframe": "TIME_FRAME_M1",
+            "interval.start_time": "2026-11-20T07:10:00+00:00",
+            "interval.end_time": "2026-11-20T07:12:00+00:00",
+        }
+        assert request.headers["authorization"] == f"Bearer {JWT}"
+        rows = [bar("2026-11-20T07:11:00Z"), bar("2026-11-20T10:10:00+03:00")]
+        if bad_timestamp:
+            rows.append(bar(bad_timestamp))
+        return httpx.Response(200, json={"symbol": "GAZP@MISX", "bars": rows})
+
+    start = datetime.fromisoformat("2026-11-20T10:10:00+03:00")
+    end = datetime.fromisoformat("2026-11-20T10:12:00+03:00")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = FinamAdapter(SECRET, client=client)
+        if bad_timestamp:
+            with pytest.raises(PermanentIOError, match="out-of-window minute"):
+                await adapter.fetch_minutes("GAZP", start, end)
+        else:
+            bars = await adapter.fetch_minutes("GAZP", start, end)
+            assert [row.quote_time.isoformat() for row in bars] == [
+                "2026-11-20T07:10:00+00:00", "2026-11-20T07:11:00+00:00",
+            ]
+            assert all(row.interval == "1m" and row.currency == "RUB" for row in bars)
+
+
+@pytest.mark.asyncio
+async def test_minute_history_keeps_valid_rows_and_excludes_conflicting_minutes():
+    def handler(request):
+        if request.method == "POST":
+            return httpx.Response(200, json={"token": JWT})
+        start = "2026-11-20T07:10:00Z"
+        conflict = "2026-11-20T07:11:00Z"
+        return httpx.Response(200, json={"symbol": "GAZP@MISX", "bars": [
+            bar(start), bar(start), bar(conflict), bar(conflict, close={"value": "124.7"}),
+            bar("2026-11-20T07:12:00Z", volume={"value": "-1"}), bar("invalid"),
+        ]})
+
+    start = datetime.fromisoformat("2026-11-20T07:10:00Z")
+    end = datetime.fromisoformat("2026-11-20T07:13:00Z")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = FinamAdapter(SECRET, client=client)
+        history = await adapter.fetch_minute_history("GAZP", start, end)
+    assert [candle.quote_time for candle in history.bars] == [start]
+    assert history.rejected == {"duplicate": 1, "conflict": 2, "ohlcv": 1, "timestamp": 1}
